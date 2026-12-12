@@ -1534,6 +1534,124 @@ fn emit_segment(
     rewritten != trimmed
 }
 
+/// Protect consumers that need the producer's actual rows rather than a summary.
+/// Only switch a literal, explicit RTK list command to direct argv execution.
+/// Never reconstruct arguments from parsed words, or wrap the pipeline in a shell.
+fn exact_list_pipeline(pipeline: &str, excluded: &[ExcludePattern]) -> Option<String> {
+    let tokens = tokenize(pipeline);
+    if tokens.iter().any(|token| {
+        !matches!(
+            token.kind,
+            TokenKind::Arg | TokenKind::Pipe(PipeKind::Stdout)
+        )
+    }) {
+        return None;
+    }
+    let mut pipes = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Pipe(PipeKind::Stdout));
+    let first = pipes.next()?.offset;
+    let mut start = first + 1;
+    for end in pipes
+        .map(|t| t.offset)
+        .chain(std::iter::once(pipeline.len()))
+    {
+        let stage = shell_split(pipeline[start..end].trim());
+        let tool = match stage.first()?.as_str() {
+            "rtk" if stage.get(1).is_some_and(|w| w == "run") => stage.get(2)?,
+            "rtk" => stage.get(1)?,
+            _ => &stage[0],
+        };
+        if !matches!(
+            tool.rsplit('/').next()?,
+            "tail" | "head" | "wc" | "sort" | "uniq" | "awk" | "jq" | "sed" | "cut"
+        ) {
+            return None;
+        }
+        start = end + 1;
+    }
+    let producer = pipeline[..first].trim_end();
+    let raw = producer
+        .strip_prefix("rtk")
+        .filter(|s| s.starts_with([' ', '\t']))
+        .map(str::trim_start);
+    let native = raw.unwrap_or(producer);
+    let args = shell_split(native);
+    let tool = args.first()?.as_str();
+    // Scope this to literal built-in names. Never interpret an alias, variable,
+    // option carrying a custom RTK meaning, or a find action as a native listing.
+    if native.split_ascii_whitespace().next()? != tool {
+        return None;
+    }
+    let list = match tool {
+        "rg" | "ls" => true,
+        "grep" => !args.iter().any(|w| {
+            matches!(
+                w.split('=').next(),
+                Some("--max" | "--max-len" | "--context-only")
+            )
+        }),
+        "git" => {
+            args.get(1).is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "log" | "ls-files" | "ls-tree" | "status" | "show" | "diff"
+                )
+            }) && args[2..].iter().all(|w| {
+                !w.starts_with('-')
+                    || matches!(
+                        w.as_str(),
+                        "--" | "--oneline"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--stat"
+                            | "--short"
+                            | "--porcelain"
+                            | "-s"
+                            | "-r"
+                            | "-n"
+                            | "-z"
+                            | "-l"
+                    )
+                    || w.strip_prefix('-')
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            })
+        }
+        "find" => {
+            args.get(1)
+                .is_some_and(|s| !s.starts_with('-') && !s.contains(['*', '?', '[']))
+                && args[2..].iter().all(|w| {
+                    !w.starts_with('-')
+                        || matches!(
+                            w.as_str(),
+                            "-name"
+                                | "-iname"
+                                | "-maxdepth"
+                                | "-mindepth"
+                                | "-type"
+                                | "-print"
+                                | "-print0"
+                        )
+                })
+        }
+        _ => false,
+    };
+    if !list {
+        return None;
+    }
+    // Returning the original text also prevents a second rewrite of the
+    // producer under head, where grouping or a cap would change row numbers.
+    if raw.is_none()
+        || is_excluded(native, excluded)
+        || is_excluded(producer, excluded)
+        || is_excluded("rtk run", excluded)
+        || producer.contains(['$', '\x60', '\\'])
+    {
+        return Some(pipeline.to_string());
+    }
+    Some(format!("rtk run{}", &pipeline[3..]))
+}
+
 fn rewrite_compound(
     cmd: &str,
     excluded: &[ExcludePattern],
@@ -1581,28 +1699,37 @@ fn rewrite_compound(
                 let lead = raw_pipeline.len() - raw_pipeline.trim_start().len();
                 let pipeline = raw_pipeline.trim();
                 result.push_str(&raw_pipeline[..lead]);
-                let rewritten_pipeline = rewrite_pipeline_final_stage(
-                    cmd,
-                    seg_start,
-                    analysis,
-                    excluded,
-                    transparent_prefixes,
-                    shell_wrapper_depth,
-                )
-                .or_else(|| {
-                    rewrite_pipeline_producer(
+                let exact = if crate::core::config::cached_config().agent.exact_pipelines
+                    && shell_wrapper_depth == 0
+                {
+                    exact_list_pipeline(pipeline, excluded)
+                } else {
+                    None
+                };
+                let rewritten_pipeline = exact.or_else(|| {
+                    rewrite_pipeline_final_stage(
                         cmd,
                         seg_start,
-                        tok.offset,
                         analysis,
                         excluded,
                         transparent_prefixes,
                         shell_wrapper_depth,
                     )
+                    .or_else(|| {
+                        rewrite_pipeline_producer(
+                            cmd,
+                            seg_start,
+                            tok.offset,
+                            analysis,
+                            excluded,
+                            transparent_prefixes,
+                            shell_wrapper_depth,
+                        )
+                    })
                 });
 
                 if let Some(rewritten) = rewritten_pipeline {
-                    any_changed = true;
+                    any_changed |= rewritten != pipeline;
                     result.push_str(&rewritten);
                 } else {
                     result.push_str(pipeline);
@@ -5093,6 +5220,62 @@ mod tests {
             rewrite_command_no_prefixes("grep -e -l src | head -3", &[]),
             Some("rtk grep -e -l src | head -3".into())
         );
+    }
+
+    #[test]
+    fn exact_list_consumers_preserve_paths_and_quoted_arguments() {
+        for (s, expected) in [
+            (
+                "rtk rg -n 'this|that' 'my file' | tail -2",
+                "rtk run rg -n 'this|that' 'my file' | tail -2",
+            ),
+            (
+                "rtk ls -1 | sort | rtk run tail -3",
+                "rtk run ls -1 | sort | rtk run tail -3",
+            ),
+            (
+                "rtk git ls-files | rtk wc -l",
+                "rtk run git ls-files | rtk wc -l",
+            ),
+            (
+                "rtk find . -name '*.rs' | /usr/bin/wc -l",
+                "rtk run find . -name '*.rs' | /usr/bin/wc -l",
+            ),
+            ("rg foo src | head -4", "rg foo src | head -4"),
+            ("rtk\trg foo | wc", "rtk run\trg foo | wc"),
+            (
+                "rtk grep item records | cut -c1-5",
+                "rtk run grep item records | cut -c1-5",
+            ),
+        ] {
+            assert_eq!(
+                exact_list_pipeline(s, &[]).as_deref(),
+                Some(expected),
+                "{s}"
+            );
+        }
+        let src = "rtk rg foo | tail";
+        assert_eq!(
+            exact_list_pipeline(src, &compile_exclude_patterns(&["rg".into()])).as_deref(),
+            Some(src)
+        );
+        for s in [
+            "rtk run rg hit | wc",
+            "rtk git push | tail",
+            "rtk find . -delete | wc",
+            "rtk find '*.rs' | wc",
+            "rtk rg x > sink | wc",
+            "rtk rg x |& wc",
+            "rtk grep --max 3 x | tail",
+            "rtk git log --output=foo | wc",
+            "rtk rg x | cat",
+            "rtk rg x | tail && git push",
+            "rtk rg x | sort | custom-consumer",
+            "rtk ls | custom-transform | wc",
+            "rtk read --reuse file | wc -l",
+        ] {
+            assert_eq!(exact_list_pipeline(s, &[]), None, "{s}");
+        }
     }
 
     /// An item-list filter folds everything after its first items, so `tail` would read the

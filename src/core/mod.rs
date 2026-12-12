@@ -1,5 +1,6 @@
 //! Building blocks shared across all RTK modules.
 
+pub mod agent;
 pub mod arg_tokenizer;
 pub mod args_utils;
 #[cfg(feature = "engine")]

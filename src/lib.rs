@@ -199,6 +199,12 @@ enum Commands {
         /// Files to read (supports multiple, like cat)
         #[arg(required = true, num_args = 1..)]
         files: Vec<PathBuf>,
+        /// Show an inclusive 1-based line range, preserving the original bytes
+        #[arg(long, value_name="START:END", conflicts_with_all = ["max_lines","head_lines","tail_lines","line_numbers","level"])]
+        range: Option<String>,
+        /// Replace an identical recent session read with a short exact-read hint
+        #[arg(long, conflicts_with_all = ["max_lines","head_lines","tail_lines","line_numbers","level"])]
+        reuse: bool,
         /// Filter: none (default, full content), minimal, aggressive
         #[arg(short, long, default_value = "none")]
         level: core::filter::FilterLevel,
@@ -1685,6 +1691,8 @@ enum GoCommands {
 
 #[derive(Debug, Subcommand)]
 enum ConfigAction {
+    /// Effective model selector and local command-output settings as JSON
+    Profile,
     /// Show or set the recovery mode (sqlite | tee | disabled)
     Recall {
         /// New mode; omit to show the current one
@@ -2568,12 +2576,22 @@ fn run_cli() -> Result<i32> {
         // ISSUE #989: support multiple files (cat file1 file2 → rtk read file1 file2)
         Commands::Read {
             files,
+            range,
+            reuse,
             level,
             max_lines,
             head_lines,
             tail_lines,
             line_numbers,
         } => {
+            if range.is_some() || reuse {
+                anyhow::ensure!(
+                    files.len() == 1 && files[0] != Path::new("-"),
+                    "range and reuse require one regular file"
+                );
+                cmds::system::observed_read::run(&files[0], range.as_deref(), reuse)?;
+                return Ok(0);
+            }
             let mut had_error = false;
             let mut stdin_seen = false;
             for file in &files {
@@ -3011,7 +3029,7 @@ fn run_cli() -> Result<i32> {
         } => search::run(
             search::Engine::Grep,
             max_len,
-            max.unwrap_or_else(|| crate::core::config::limits().grep_max_results),
+            max.unwrap_or_else(|| core::agent::profile().grep_max_results),
             context_only,
             &extra_args,
             cli.verbose,
@@ -3020,7 +3038,7 @@ fn run_cli() -> Result<i32> {
         Commands::Rg { extra_args } => search::run(
             search::Engine::Rg,
             80,
-            crate::core::config::limits().grep_max_results,
+            core::agent::profile().grep_max_results,
             false,
             &extra_args,
             cli.verbose,
@@ -3345,6 +3363,14 @@ fn run_cli() -> Result<i32> {
 
         Commands::Config { create, action } => {
             match action {
+                Some(ConfigAction::Profile) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&core::agent::resolve(
+                            &core::config::Config::load()?
+                        ))?
+                    );
+                }
                 Some(ConfigAction::Recall { mode: None }) => {
                     core::config::show_recall_mode()?;
                 }

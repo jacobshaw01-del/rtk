@@ -1004,7 +1004,7 @@ pub fn run(
 
     let has_context = detected_flags.context;
 
-    let per_file = config::limits().grep_max_per_file;
+    let per_file = crate::core::agent::profile().grep_max_per_file;
     let rows = by_file.values().map(Vec::len).sum::<usize>();
     // Context rows spend space too. A search that fits is printed verbatim, so
     // it must not evict real recall entries or count phantom elisions.

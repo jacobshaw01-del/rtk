@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "super::agent::Settings::empty")]
+    pub agent: super::agent::Settings,
     #[serde(default)]
     pub tracking: TrackingConfig,
     #[serde(default)]
@@ -239,6 +241,7 @@ pub struct TelemetryConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LimitsConfig {
     /// Max total grep results to show (default: 200)
     pub grep_max_results: usize,

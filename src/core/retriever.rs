@@ -89,6 +89,52 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+// Optional observation metadata lives alongside private recall data. It cannot
+// evict recovery records or inflate elision counts. Expiry is from the last
+// actual output, never extended by a hit. Failure always means a full read.
+const READ_FRESH_SECONDS: i64 = 600;
+
+pub(crate) fn seen_read(cfg: &RetrieverConfig, key: &[u8; 32], digest: &[u8; 32]) -> bool {
+    let now = now_secs();
+    with_existing(cfg, |db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM read_receipts WHERE scope_key=?1
+             AND digest=?2 AND shown_at BETWEEN ?3 AND ?4)",
+            params![
+                key.as_slice(),
+                digest.as_slice(),
+                now - READ_FRESH_SECONDS,
+                now
+            ],
+            |r| r.get::<_, bool>(0),
+        )?)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+pub(crate) fn remember_read(cfg: &RetrieverConfig, key: &[u8; 32], digest: &[u8; 32]) {
+    let _ = with_open(cfg, |db| {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS read_receipts (
+            scope_key BLOB PRIMARY KEY, digest BLOB NOT NULL, shown_at INTEGER NOT NULL
+        )",
+        )?;
+        let now = now_secs();
+        tx.execute(
+            "INSERT OR REPLACE INTO read_receipts VALUES (?1,?2,?3)",
+            params![key.as_slice(), digest.as_slice(), now],
+        )?;
+        tx.execute("DELETE FROM read_receipts WHERE shown_at < ?1 OR rowid IN
+            (SELECT rowid FROM read_receipts ORDER BY shown_at DESC, rowid DESC LIMIT -1 OFFSET 512)",
+            [now-READ_FRESH_SECONDS])?;
+        tx.commit()?;
+        Ok(())
+    });
+}
+
 fn content_hash(command: &str, content: &[u8]) -> String {
     use base16ct::HexDisplay;
     use sha2::{Digest, Sha256};
