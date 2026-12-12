@@ -1,6 +1,5 @@
 //! Compact the native property-list output of `xcrun simctl listapps`.
 
-use crate::core::arg_tokenizer::{self, Dialect, TokenKind, ValueSpec};
 use crate::core::args_utils::restore_double_dash;
 use crate::core::shell::{display_args, with_args};
 use crate::core::utils::{exit_code_from_output, resolved_command};
@@ -59,21 +58,9 @@ fn compact_stdout(raw: &[u8], exit_code: i32) -> Cow<'_, [u8]> {
 }
 
 fn is_app_inventory(args: &[String]) -> bool {
-    let tokens = arg_tokenizer::tokenize_grammar(
-        args,
-        &|kind, name| match (kind, name) {
-            (TokenKind::Long, "sdk" | "toolchain" | "set" | "profiles") => Some(ValueSpec::value()),
-            _ => None,
-        },
-        Dialect::Posix,
-    );
-    // Only the plain inventory has a known output contract. Explicit options,
-    // xcrun lookup modes, and all other tools/subcommands retain native stdio.
-    tokens.len() == 3
-        && tokens.iter().all(|token| token.is_free_positional())
-        && tokens[0].text == "simctl"
-        && tokens[1].text == "listapps"
-        && !tokens[2].text.is_empty()
+    // Only the exact three positional operands have a known output contract.
+    matches!(args, [tool, action, device]
+        if tool == "simctl" && action == "listapps" && !device.is_empty() && !device.starts_with('-'))
 }
 
 fn filter_listapps(raw: &str) -> Option<String> {

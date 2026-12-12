@@ -34,7 +34,7 @@ truncate_lines_at = 400
 # matter; anything cut in between stays recoverable through the recall hint.
 head_lines = 70
 tail_lines = 30
-on_empty = "xcodebuild: ok"
+on_empty = "xcodebuild: no verdict captured, check exit status"
 
 [[tests.xcodebuild]]
 name = "keeps diagnostics and the verdict, drops modern build steps"
@@ -103,9 +103,17 @@ Failing tests:
 expected = "✘ Test appCatalogIsTranslated() recorded an issue at LocalizationGuardTests.swift:184:9: Expectation failed: offenders.isEmpty\n↳ offenders.isEmpty → false\n✘ Test appCatalogIsTranslated() failed after 0.508 seconds with 1 issue.\n✘ Test run with 20 tests in 2 suites failed after 1.419 seconds with 1 issue.\nFailing tests:\n\tLocalizationGuardTests.appCatalogIsTranslated()\n** TEST FAILED **"
 
 [[tests.xcodebuild]]
-name = "empty input returns on_empty message"
+name = "empty input does not assert success"
 input = ""
-expected = "xcodebuild: ok"
+expected = "xcodebuild: no verdict captured, check exit status"
+
+[[tests.xcodebuild]]
+name = "unrecognized build output cannot establish success"
+input = """
+SwiftCompile normal arm64 /tmp/App.swift
+SwiftDriver App normal arm64
+"""
+expected = "xcodebuild: no verdict captured, check exit status"
 
 [[tests.xcodebuild]]
 name = "keeps a verdict glued onto the end of a backtrace line"

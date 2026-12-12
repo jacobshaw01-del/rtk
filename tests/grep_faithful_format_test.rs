@@ -88,6 +88,26 @@ fn single_multi_recursive_and_h_match_grep() {
 }
 
 #[test]
+fn directory_action_after_recursion_keeps_the_filename() {
+    let d = tempfile::tempdir().unwrap();
+    let f = write(d.path(), "f1.txt", "apple\nzebra apple\nbanana\n");
+    let (recursive, _) = rtk_grep(&["-rn", "apple", &f]);
+    assert_eq!(recursive, format!("{f}:1:apple\n{f}:2:zebra apple\n"));
+    for flags in [
+        &["-rn", "-d", "read"][..],
+        &["-rn", "-d", "skip"][..],
+        &["-rnd", "read"][..],
+        &["-Rn", "--directories=skip"][..],
+        &["-n", "-d", "recurse", "-d", "read"][..],
+    ] {
+        let args = [flags, &["apple", f.as_str()]].concat();
+        let (out, code) = rtk_grep(&args);
+        assert_eq!(out, recursive, "stdout for {args:?}");
+        assert_eq!(code, Some(0), "exit code for {args:?}");
+    }
+}
+
+#[test]
 fn no_match_matches_grep() {
     let d = tempfile::tempdir().unwrap();
     let f = write(d.path(), "f.txt", "hello\n");
@@ -260,4 +280,78 @@ fn dash_l_and_dash_cap_l_match_grep() {
     // byte-identical here and so invisible to the assertions above.
     assert_eq_grep_file_list(&["-l", "8080", &f4, &f2]);
     assert_eq_grep_file_list(&["-L", "8080", &f4, &f2]);
+}
+
+#[test]
+fn capped_search_recovers_shortened_and_hidden_rows_once() {
+    let d = common::tempdir();
+    let db = d.path().join("saved.db");
+    let file = "a file.txt";
+    let long = format!("needle {}", "x".repeat(200));
+    let text = format!("{long}\nneedle two\nneedle three\nneedle four\n");
+    write(d.path(), file, &text);
+    write(d.path(), "b file.txt", "needle five\n");
+    let run = |args: &[&str]| {
+        let output = common::rtk_command()
+            .args(args)
+            .current_dir(d.path())
+            .env("RTK_RECALL_DB", &db)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The ordinary full result must not even create a recall store.
+    assert_eq!(run(&["grep", "needle", file]), text);
+    if db.exists() {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM recall", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    let out = run(&["grep", "--max", "3", "-nH", "needle", file, "b file.txt"]);
+    assert!(
+        out.contains("5 matches in 2 files (showing 3/5 lines, 1 shortened)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a file.txt:\n  1:needle") && out.contains("  3:needle three"),
+        "{out}"
+    );
+    assert_eq!(out.matches("rtk recall ").count(), 1);
+    let id = out
+        .split_once("rtk recall ")
+        .unwrap()
+        .1
+        .trim_end()
+        .trim_end_matches(']');
+    let recalled = run(&["recall", id]);
+    assert_eq!(
+        recalled.trim_end(),
+        format!("{file}:1:{long}\n{file}:4:needle four\nb file.txt:1:needle five")
+    );
+}
+
+#[test]
+fn capped_search_reports_unavailable_recovery_and_keeps_context_counts_separate() {
+    let d = common::tempdir();
+    let body = format!("{}\nneedle\n{}\n", "a".repeat(200), "b".repeat(200));
+    let file = write(d.path(), "context.txt", &body);
+    let output = common::rtk_command()
+        .args(["grep", "--max", "2", "-C1", "needle", &file])
+        .env("RTK_RECALL", "0")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(out.len() < body.len());
+    assert!(
+        out.contains("1 match in 1 file (showing 2/3 lines"),
+        "{out}"
+    );
+    assert!(
+        out.contains("recall unavailable") && !out.contains("rtk recall "),
+        "{out}"
+    );
 }

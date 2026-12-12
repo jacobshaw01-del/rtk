@@ -28,7 +28,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    pipe_cmd, read, search, summary, tree, wc_cmd, xcrun_cmd,
+    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd, xcrun_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -454,8 +454,8 @@ enum Commands {
         // flows to extra_args and is forwarded verbatim to grep/rg, which applies
         // genuine --max-count while RTK still compacts (matches how `rtk rg -m`
         // already behaves). --max keeps its long form.
-        #[arg(long, default_value = "200")]
-        max: usize,
+        #[arg(long)]
+        max: Option<usize>,
         /// Show only match context (not full line)
         #[arg(long)]
         context_only: bool,
@@ -676,6 +676,13 @@ enum Commands {
         args: Vec<String>,
     },
 
+    /// Nix search with compact output. Every other nix command passes through.
+    Nix {
+        /// Arguments passed to nix
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// ESLint with grouped rule violations
     Lint {
         /// Linter arguments
@@ -706,8 +713,9 @@ enum Commands {
 
     /// Cargo commands with compact output
     Cargo {
-        #[command(subcommand)]
-        command: CargoCommands,
+        /// Cargo arguments, including toolchain selectors and global options
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
 
     /// npm run with filtered output (strip boilerplate)
@@ -1083,8 +1091,9 @@ enum Commands {
     ///
     /// 1 - nothing printed, no rewrite (no RTK equivalent, nothing left to
     /// rewrite, a command excluded in config, a construct RTK does not
-    /// rewrite such as `$(...)` or a file redirect, or a deny rule matched
-    /// inside a shell wrapper's script): run the command unchanged.
+    /// rewrite such as `$(...)` or a file redirect, a deny rule matched
+    /// inside a shell wrapper's script, or an ask seen only once a line
+    /// continuation is joined): run the command unchanged.
     ///
     /// 2 - a deny matched (checked before anything else). Nothing printed: a
     /// deny rule, defer to the agent's own deny. A message printed: an rtk
@@ -1097,7 +1106,7 @@ enum Commands {
     /// Compare the rewrite with the original: a command already in RTK form can
     /// come back as itself under 0 or 3.
     ///
-    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite "$CMD") || exit 0` drops it.
+    /// Exit 3 is still a rewrite, so `REWRITTEN=$(rtk rewrite -- "$CMD") || exit 0` drops it.
     ///
     /// See hooks/claude/rtk-rewrite.sh in the RTK repository for reference handling.
     Rewrite {
@@ -1401,6 +1410,12 @@ enum GitCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// List tree entries; plain path lists are folded by directory
+    LsTree {
+        /// Git ls-tree arguments (tree-ish, paths, flags)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Passthrough: runs any unsupported git subcommand directly
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -1614,49 +1629,6 @@ enum PrismaMigrateCommands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum CargoCommands {
-    /// Build with compact output (strip Compiling lines, keep errors)
-    Build {
-        /// Additional cargo build arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Test with failures-only output
-    Test {
-        /// Additional cargo test arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Clippy with warnings grouped by lint rule
-    Clippy {
-        /// Additional cargo clippy arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Check with compact output (strip Checking lines, keep errors)
-    Check {
-        /// Additional cargo check arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Install with compact output (strip dep compilation, keep installed/errors)
-    Install {
-        /// Additional cargo install arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Nextest with failures-only output
-    Nextest {
-        /// Additional cargo nextest arguments (e.g., run, list, --lib)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Passthrough: runs any unsupported cargo subcommand directly
-    #[command(external_subcommand)]
-    Other(Vec<OsString>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1913,19 +1885,27 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    let matches = rtk_command().try_get_matches_from(args)?;
-    <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let matches = rtk_command().try_get_matches_from(&raw_args)?;
+    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
+    if let Commands::Cargo { args } = &mut cli.command {
+        // A flat trailing-args field preserves -- after its first argument, but clap
+        // consumes a leading --. Restore that separator from the raw OS argv suffix.
+        let start = raw_args.len() - args.len();
+        if start > 0 && raw_args[start - 1] == "--" {
+            args.insert(0, OsString::from("--"));
+        }
+    }
+    Ok(cli)
 }
 
 fn run_fallback(parse_error: clap::Error) -> Result<i32> {
     use crate::core::utils::ChildArgExt;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // No args → show Clap's error (user ran just "rtk" with bad syntax)
-    if args.is_empty() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(args) = fallback_command_args(&raw_args) else {
         parse_error.exit();
-    }
+    };
 
     // RTK meta-commands should never fall back to raw execution.
     // e.g. `rtk gain --badtypo` should show Clap's error, not try to run `gain` from $PATH.
@@ -1933,21 +1913,9 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         parse_error.exit();
     }
 
-    // `rtk test` deliberately shadows the POSIX `test` binary, so it cannot join
-    // that list — but a misused `--shell` is RTK's own flag, not something to
-    // hand to `test`. Without this, `rtk test --shell` execs the real `test`
-    // with no arguments and exits 0, silently ignoring the request (#4125).
-    //
-    // Scoped to `test` alone: `--shell` is a flag other tools carry too, and an
-    // argv-wide scan would refuse to run `just --shell bash` or
-    // `hyperfine --shell=none` — including the spellings the hook itself emits.
-    if args[0] == "test"
-        && args
-            .iter()
-            .any(|arg| arg == "--shell" || arg.starts_with("--shell="))
-    {
-        parse_error.exit();
-    }
+    // Fallbacks execute tools too, including TOML filters and typed commands
+    // whose native arguments clap rejects. Keep meta diagnostics above the gate.
+    hooks::integrity::runtime_check()?;
 
     // Dynamic task subcommands: `rtk bulk-read ...` resolves from
     // the active pipeline before anything falls back to raw execution.
@@ -2114,6 +2082,44 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
             }
         }
     }
+}
+
+fn fallback_command_args(args: &[String]) -> Option<Vec<String>> {
+    // Derive the valueless root options from the same clap command used to parse Cli.
+    // A removed flag must never silently turn a filtered command into raw passthrough.
+    let command = rtk_command();
+    let root_flags: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| arg.get_index().is_none() && !arg.get_action().takes_values())
+        .collect();
+
+    let mut command_index = 0;
+    while let Some(arg) = args.get(command_index) {
+        let long_flag = arg
+            .strip_prefix("--")
+            .is_some_and(|name| root_flags.iter().any(|flag| flag.get_long() == Some(name)));
+        let short_flags = arg.strip_prefix('-').is_some_and(|cluster| {
+            !cluster.is_empty()
+                && !cluster.starts_with('-')
+                && cluster.chars().all(|short| {
+                    root_flags
+                        .iter()
+                        .any(|flag| flag.get_short() == Some(short))
+                })
+        });
+        if long_flag || short_flags {
+            command_index += 1;
+        } else {
+            break;
+        }
+    }
+
+    let command = args.get(command_index)?;
+    if command.starts_with('-') {
+        return None;
+    }
+
+    Some(args[command_index..].to_vec())
 }
 
 #[derive(Debug, Subcommand)]
@@ -2361,7 +2367,7 @@ fn uninstall_init_dispatch<UninstallHermes, UninstallStandard>(
     ctx: hooks::init::InitContext,
     uninstall_hermes: UninstallHermes,
     uninstall_standard: UninstallStandard,
-) -> Result<()>
+) -> Result<i32>
 where
     UninstallHermes: FnOnce(hooks::init::InitContext) -> Result<()>,
     UninstallStandard: FnOnce(
@@ -2373,18 +2379,23 @@ where
         bool,
         hooks::init::PatchMode,
         hooks::init::InitContext,
-    ) -> Result<()>,
+    ) -> Result<i32>,
 {
     if agent == Some(AgentTarget::Hermes) {
-        uninstall_hermes(ctx)
+        uninstall_hermes(ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Trae) {
-        hooks::init::uninstall_trae_mode(global, ctx)
+        hooks::init::uninstall_trae_mode(global, ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Antigravity) {
-        hooks::init::uninstall_antigravity_mode(global, ctx)
+        hooks::init::uninstall_antigravity_mode(global, ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Droid) {
-        hooks::init::uninstall_droid(global, ctx)
+        hooks::init::uninstall_droid(global, ctx)?;
+        Ok(0)
     } else if agent == Some(AgentTarget::Vibe) {
-        hooks::init::uninstall_vibe(ctx)
+        hooks::init::uninstall_vibe(ctx)?;
+        Ok(0)
     } else {
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
@@ -2493,13 +2504,18 @@ fn require_single_script(subcommand: &str, shell: Option<&str>, command: &[Strin
 
 /// Whether this invocation runs the daily telemetry ping. A parsed
 /// `rtk hook …` command does not: the hook processors run before every
-/// command an agent runs. Anything clap rejects (help, version, a
-/// passthrough command) still runs it.
+/// command an agent runs. Neither does `rtk telemetry forget`: the send thread
+/// would outlive the command and could write the ping marker back after
+/// `forget` deleted it. Anything clap rejects (help, version, a passthrough
+/// command) still runs it.
 fn pings_telemetry(parsed: &Result<Cli, clap::Error>) -> bool {
     !matches!(
         parsed,
         Ok(Cli {
-            command: Commands::Hook { .. },
+            command: Commands::Hook { .. }
+                | Commands::Telemetry {
+                    command: core::telemetry_cmd::TelemetrySubcommand::Forget,
+                },
             ..
         })
     )
@@ -2740,6 +2756,13 @@ fn run_cli() -> Result<i32> {
                 GitCommands::Other(args) => {
                     git_cmd::run_passthrough(&args, &global_args, cli.verbose)?
                 }
+                GitCommands::LsTree { args } => git_cmd::run(
+                    git_cmd::GitCommand::LsTree,
+                    &args,
+                    None,
+                    cli.verbose,
+                    &global_args,
+                )?,
             }
         }
 
@@ -2988,15 +3011,20 @@ fn run_cli() -> Result<i32> {
         } => search::run(
             search::Engine::Grep,
             max_len,
-            max,
+            max.unwrap_or_else(|| crate::core::config::limits().grep_max_results),
             context_only,
             &extra_args,
             cli.verbose,
         )?,
         Commands::AstGrep { extra_args } => ast_grep_cmd::run(&extra_args)?,
-        Commands::Rg { extra_args } => {
-            search::run(search::Engine::Rg, 80, 200, false, &extra_args, cli.verbose)?
-        }
+        Commands::Rg { extra_args } => search::run(
+            search::Engine::Rg,
+            80,
+            crate::core::config::limits().grep_max_results,
+            false,
+            &extra_args,
+            cli.verbose,
+        )?,
 
         Commands::Init {
             global,
@@ -3040,7 +3068,7 @@ fn run_cli() -> Result<i32> {
                     hooks::init::uninstall_copilot(ctx)?;
                 }
             } else if uninstall {
-                uninstall_init_dispatch(
+                return uninstall_init_dispatch(
                     agent,
                     global,
                     gemini,
@@ -3049,7 +3077,7 @@ fn run_cli() -> Result<i32> {
                     ctx,
                     hooks::init::uninstall_hermes,
                     hooks::init::uninstall_with_patch_mode,
-                )?;
+                );
             } else if gemini {
                 hooks::init::run_gemini(global, hook_only, patch_mode, ctx)?;
             } else if copilot {
@@ -3133,11 +3161,15 @@ fn run_cli() -> Result<i32> {
             }
         }
 
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
         Commands::Wc { args } => wc_cmd::run(&args, cli.verbose)?,
 
         Commands::Xcrun { args } => xcrun_cmd::run(&args, cli.verbose)?,
 
         Commands::Gain(gain_args) => {
+            #[cfg(windows)]
+            analytics::gain::configure_console_color();
             let GainArgs {
                 project,
                 graph,
@@ -3392,27 +3424,7 @@ fn run_cli() -> Result<i32> {
 
         Commands::Playwright { args } => playwright_cmd::run(&args, cli.verbose)?,
 
-        Commands::Cargo { command } => match command {
-            CargoCommands::Build { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Build, &args, cli.verbose)?
-            }
-            CargoCommands::Test { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Test, &args, cli.verbose)?
-            }
-            CargoCommands::Clippy { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Clippy, &args, cli.verbose)?
-            }
-            CargoCommands::Check { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Check, &args, cli.verbose)?
-            }
-            CargoCommands::Install { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Install, &args, cli.verbose)?
-            }
-            CargoCommands::Nextest { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Nextest, &args, cli.verbose)?
-            }
-            CargoCommands::Other(args) => cargo_cmd::run_passthrough(&args, cli.verbose)?,
-        },
+        Commands::Cargo { args } => cargo_cmd::run(&args, cli.verbose)?,
 
         Commands::Bun { command } => match command {
             BunCommands::Install { args } => bun_cmd::run_pkg("install", &args, cli.verbose)?,
@@ -3709,7 +3721,8 @@ fn run_cli() -> Result<i32> {
                     return Ok(2);
                 };
                 match path.decide(&raw) {
-                    HookDecision::AllowRewrite(rewritten) | HookDecision::AskRewrite(rewritten) => {
+                    HookDecision::AllowRewrite(rewritten)
+                    | HookDecision::AskRewrite(rewritten, _) => {
                         println!("{}", rewritten);
                         0
                     }
@@ -4072,6 +4085,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
             | Commands::Prettier { .. }
@@ -4115,6 +4129,33 @@ mod tests {
     use super::*;
     use crate::core::test_isolation;
     use std::cell::Cell;
+
+    #[test]
+    fn test_cargo_cli_preserves_global_options_and_separators() {
+        for args in [
+            vec!["+stable", "--locked", "check"],
+            vec!["--config", "check", "test", "--", "--nocapture"],
+            vec![
+                "+nightly",
+                "-Z",
+                "unstable-options",
+                "-C",
+                "some path",
+                "check",
+            ],
+            vec!["+stable", "--help"],
+            vec!["--", "check"],
+            vec!["--", "--", "check"],
+            vec!["check", "--", "--nocapture"],
+        ] {
+            let cli = try_parse_cli_from(["rtk", "cargo"].into_iter().chain(args.iter().copied()))
+                .unwrap();
+            let Commands::Cargo { args: parsed } = cli.command else {
+                panic!("expected cargo")
+            };
+            assert_eq!(parsed, args.iter().map(OsString::from).collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn test_jest_and_vitest_get_the_hook_integrity_check() {
@@ -4404,7 +4445,10 @@ mod tests {
             Commands::Grep {
                 max, extra_args, ..
             } => {
-                assert_eq!(max, 200, "max must stay at its default, not consume `-m`");
+                assert_eq!(
+                    max, None,
+                    "native `-m` must leave the configured cap in effect"
+                );
                 assert_eq!(extra_args, vec!["-m", "5", "pattern", "file"]);
             }
             _ => panic!("Expected Grep command"),
@@ -4450,7 +4494,7 @@ mod tests {
             },
             |_, _, _, _, _, _, _, _| {
                 standard_called.set(true);
-                Ok(())
+                Ok(0)
             },
         );
 
@@ -4511,7 +4555,7 @@ mod tests {
                 assert!(global);
                 assert!(omp);
                 assert_eq!(patch_mode, hooks::init::PatchMode::Auto);
-                Ok(())
+                Ok(0)
             },
         );
 
@@ -4677,6 +4721,7 @@ mod tests {
             "prisma",
             "tsc",
             "next",
+            "nix",
             "ng",
             "lint",
             "prettier",
@@ -4778,12 +4823,12 @@ mod tests {
 
     #[test]
     fn grep_dash_h_reaches_grep() {
-        let cli = try_parse_cli_from(["rtk", "grep", "-h", "TODO", "a.txt"]).unwrap();
-        match cli.command {
-            Commands::Grep { extra_args, .. } => {
-                assert_eq!(extra_args, vec!["-h", "TODO", "a.txt"]);
+        for args in [["-h", "TODO", "a.txt"], ["-hr", "TODO", "dir"]] {
+            let cli = try_parse_cli_from(["rtk", "grep"].into_iter().chain(args)).unwrap();
+            match cli.command {
+                Commands::Grep { extra_args, .. } => assert_eq!(extra_args, args),
+                other => panic!("Expected Grep command, got {other:?}"),
             }
-            other => panic!("Expected Grep command, got {other:?}"),
         }
     }
 
@@ -5244,10 +5289,19 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_forget_skips_the_telemetry_ping() {
+        assert!(
+            !pings_telemetry(&try_parse_cli_from(["rtk", "telemetry", "forget"])),
+            "a ping thread started by `forget` could recreate the marker it deletes"
+        );
+    }
+
+    #[test]
     fn other_invocations_still_run_the_ping() {
         for args in [
             &["rtk", "ls"][..],
             &["rtk", "gain"],
+            &["rtk", "telemetry", "status"],
             &["rtk", "--help"],
             &["rtk", "--version"],
             // Rejected by clap: an unknown command runs through the fallback,
@@ -5734,6 +5788,36 @@ mod tests {
     }
 
     #[test]
+    fn test_fallback_skips_supported_global_flags_before_command() {
+        for flags in [
+            vec!["-v"],
+            vec!["--verbose"],
+            vec!["-vv"],
+            vec!["-v", "-v"],
+            vec!["--skip-env"],
+            vec!["-vvv", "--skip-env"],
+        ] {
+            let args: Vec<String> = flags
+                .into_iter()
+                .chain(["echo", "--help"])
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                fallback_command_args(&args),
+                Some(vec!["echo".to_string(), "--help".to_string()])
+            );
+        }
+    }
+
+    #[test]
+    fn test_fallback_rejects_unrecognized_leading_flag() {
+        for flag in ["-u", "-vx", "-", "--ultra-compact", "--verbose=1"] {
+            let args = [flag.to_string(), "echo".to_string(), "hi".to_string()];
+            assert_eq!(fallback_command_args(&args), None, "accepted {flag}");
+        }
+    }
+
+    #[test]
     fn test_npx_unknown_tool_passthrough() {
         // The bug (rtk-ai/rtk#815) was that unknown tools under `rtk npx`
         // were dispatched to `npm` instead of `npx`. At the parse level, the
@@ -5881,7 +5965,7 @@ mod tests {
     }
 
     /// Parse `rtk grep …` into the full `Grep` field set for inspection.
-    fn parse_grep(args: &[&str]) -> Result<(usize, usize, bool, Vec<String>), clap::Error> {
+    fn parse_grep(args: &[&str]) -> Result<(usize, Option<usize>, bool, Vec<String>), clap::Error> {
         match try_parse_cli_from(args)?.command {
             Commands::Grep {
                 max_len,
@@ -5910,7 +5994,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(max_len, 40);
-        assert_eq!(max, 5);
+        assert_eq!(max, Some(5));
         assert!(context_only);
         assert_eq!(extra_args, vec!["FOO", "path"]);
     }
@@ -5920,11 +6004,15 @@ mod tests {
         // Once the pattern starts the trailing slot, later tokens — even rtk's
         // own `--max-len` — pass through verbatim rather than binding as options.
         // The mechanism is `allow_hyphen_values`, not `trailing_var_arg`.
-        let (max_len, _, _, extra_args) =
+        let (max_len, max, _, extra_args) =
             parse_grep(&["rtk", "grep", "FOO", "--max-len", "40"]).unwrap();
         assert_eq!(
             max_len, 80,
             "option after pattern must NOT bind (default kept)"
+        );
+        assert!(
+            max.is_none(),
+            "use the configured limit in the absence of --max"
         );
         assert_eq!(extra_args, vec!["FOO", "--max-len", "40"]);
     }
